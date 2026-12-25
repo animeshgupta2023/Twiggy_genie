@@ -8,6 +8,7 @@ from app.auth.service import AuthError, verify_token_and_get_user
 from app.commerce.router import router as commerce_router
 from app.db import close_db, connect_db, get_db
 from app.mcp_server.server import mcp_http_app
+from app.agent.router import router as agent_router
 
 
 @asynccontextmanager
@@ -57,6 +58,7 @@ async def mcp_bearer_auth_middleware(request: Request, call_next):
 
 app.include_router(auth_router)
 app.include_router(commerce_router)
+app.include_router(agent_router)
 
 
 @app.get("/health")

@@ -196,11 +196,29 @@ async def search_restaurants(
         results.sort(key=lambda x: (-x["rating"], x["estimated_eta_minutes"]))
 
     limited = results[: max(1, min(limit, 30))]
+
+    filter_note = None
+    if not results:
+        active = [f"city={city}", f"diet={user.diet}"]
+        if user.allergens:
+            active.append(f"excluded_allergens={user.allergens}")
+        if query:
+            active.append(f"query='{query}'")
+        if cuisine:
+            active.append(f"cuisine='{cuisine}'")
+        filter_note = (
+            f"0 open dishes matched after enforcing profile filters ({', '.join(active)}). "
+            "Either this exact dish is not on any open menu in this city, or all matching items "
+            "contained forbidden allergens or violated the user's diet."
+        )
+
+
     return {
         "city": target_city,
         "count": len(limited),
         "total_matched": len(results),
         "restaurants": limited,
+        "filter_note": filter_note,
     }
 
 
