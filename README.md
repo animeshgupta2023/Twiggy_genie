@@ -4,6 +4,16 @@ Twiggy Genie is a full-stack, AI-powered food ordering application. It combines 
 
 Users can search restaurants, browse menus, maintain a cart, preview and place orders, track live status updates, and receive recommendations that respect their diet, allergens, budget, and confirmation requirements.
 
+## Live Deployment
+
+| Service | URL |
+| :--- | :--- |
+| **Genie Web App (Frontend)** | https://twiggy-genie-kappa-pearl.vercel.app/ |
+| **Commerce & Agent API (Backend)** | https://twiggygenie-production-58edeedd.up.railway.app/ |
+| **API Docs (Swagger)** | https://twiggygenie-production-58edeedd.up.railway.app/docs |
+| **Remote MCP Endpoint** | https://twiggygenie-production-58edeedd.up.railway.app/mcp |
+| **Health Check** | https://twiggygenie-production-58edeedd.up.railway.app/health |
+
 ## Features
 
 - **Conversational ordering** with Gemini and LangGraph
@@ -208,7 +218,7 @@ The web UI provides **3 one-click Demo Profiles** (Bengaluru Veg No-Peanut, Mumb
 For automated tests, MCP Inspector, or custom clients, mint an isolated Bearer JWT with:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+curl -s -X POST https://twiggygenie-production-58edeedd.up.railway.app/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
@@ -227,7 +237,7 @@ Use that exact token as `Authorization: Bearer <jwt>` for both `/api/*` and `/mc
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "http://127.0.0.1:8000/mcp",
+      "url": "https://twiggygenie-production-58edeedd.up.railway.app/mcp",
       "headers": {
         "Authorization": "Bearer <jwt-from-eval-token>"
       }
