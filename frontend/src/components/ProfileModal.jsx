@@ -26,10 +26,16 @@ export default function ProfileModal({ token, user, onClose, onUpdated }) {
     e.preventDefault();
     setSaving(true);
     setError('');
+    const parsedBudget = Number(form.budget);
+    if (!Number.isFinite(parsedBudget) || parsedBudget < 50 || parsedBudget > 50000) {
+      setError('Budget must be between ₹50 and ₹50,000.');
+      setSaving(false);
+      return;
+    }
     try {
       const updated = await api.updateProfile(token, {
         ...form,
-        budget: Number(form.budget) || 500,
+        budget: parsedBudget,
       });
       onUpdated(updated);
       onClose();

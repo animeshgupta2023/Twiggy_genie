@@ -47,6 +47,16 @@ export default function ChatPanel({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, streaming]);
 
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // Ignore cleanup errors from SpeechRecognition
+      }
+    };
+  }, []);
+
   const starterPrompts = [
     `Order something spicy under ₹300 that arrives in 30 mins`,
     user.diet === 'jain' ? 'Get me a light jain lunch' : 'Recommend a top-rated dinner under ₹350',
@@ -85,7 +95,11 @@ export default function ChatPanel({
       }
     };
     recognitionRef.current = rec;
-    rec.start();
+    try {
+      rec.start();
+    } catch {
+      setListening(false);
+    }
   };
 
   return (

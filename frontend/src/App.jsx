@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Sparkles, MapPin, ShieldAlert, Wallet, SlidersHorizontal, LogOut } from 'lucide-react';
+import { Sparkles, MapPin, ShieldAlert, Wallet, SlidersHorizontal, LogOut, X } from 'lucide-react';
 import { api, streamSSE } from './api';
 import AuthView from './components/AuthView';
 import ProfileModal from './components/ProfileModal';
@@ -24,8 +24,10 @@ export default function App() {
   const [activeOrder, setActiveOrder] = useState(null);
   const [orderStreaming, setOrderStreaming] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  const [actionError, setActionError] = useState('');
 
   const orderAbortRef = useRef(null);
+  const chatAbortRef = useRef(null);
 
   const hydrateCommerce = useCallback(async (authToken) => {
     try {
@@ -68,18 +70,14 @@ export default function App() {
 
   // Subscribe to live SSE order status stream whenever activeOrder is non-terminal
   const activeOrderId = activeOrder?.order_id;
-  const activeOrderStatus = activeOrder?.status;
+  const isActiveOrderTerminal =
+    activeOrder?.status === 'DELIVERED' || activeOrder?.status === 'CANCELLED';
 
   useEffect(() => {
     orderAbortRef.current?.abort();
     setOrderStreaming(false);
 
-    if (
-      !token ||
-      !activeOrderId ||
-      activeOrderStatus === 'DELIVERED' ||
-      activeOrderStatus === 'CANCELLED'
-    ) {
+    if (!token || !activeOrderId || isActiveOrderTerminal) {
       return;
     }
 
@@ -101,6 +99,9 @@ export default function App() {
               : [data, ...prev];
           });
         }
+        if (eventName === 'error' && data?.message) {
+          setActionError(data.message);
+        }
         if (eventName === 'done') {
           setOrderStreaming(false);
         }
@@ -110,12 +111,19 @@ export default function App() {
       .finally(() => setOrderStreaming(false));
 
     return () => controller.abort();
-  }, [token, activeOrderId, activeOrderStatus]);
+  }, [token, activeOrderId, isActiveOrderTerminal]);
 
   const handleAuthSuccess = (newToken, newUser) => {
+    orderAbortRef.current?.abort();
+    chatAbortRef.current?.abort();
     localStorage.setItem('twiggy_token', newToken);
     setToken(newToken);
     setUser(newUser);
+    setCart(null);
+    setOrders([]);
+    setActiveOrder(null);
+    setActionError('');
+    setStreaming(false);
     setMessages([]);
     setSessionId(makeSessionId());
     hydrateCommerce(newToken);
@@ -123,19 +131,27 @@ export default function App() {
 
   const handleSignOut = () => {
     orderAbortRef.current?.abort();
+    chatAbortRef.current?.abort();
     localStorage.removeItem('twiggy_token');
     setToken('');
     setUser(null);
     setCart(null);
     setOrders([]);
     setActiveOrder(null);
+    setActionError('');
+    setStreaming(false);
     setMessages([]);
   };
 
   const handleSendMessage = async (text) => {
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
     const userMsgId = `u_${Date.now()}`;
     const botMsgId = `a_${Date.now() + 1}`;
 
+    setActionError('');
     setMessages((prev) => [
       ...prev,
       { id: userMsgId, role: 'user', content: text },
@@ -144,6 +160,7 @@ export default function App() {
     setStreaming(true);
 
     const updateBot = (updater) => {
+      if (controller.signal.aborted) return;
       setMessages((prev) => prev.map((m) => (m.id === botMsgId ? updater(m) : m)));
     };
 
@@ -151,8 +168,10 @@ export default function App() {
       await streamSSE('/api/chat/stream', {
         method: 'POST',
         token,
+        signal: controller.signal,
         body: { session_id: sessionId, message: text },
         onEvent: (eventName, data) => {
+          if (controller.signal.aborted) return;
           if (eventName === 'session' && data.session_id) {
             setSessionId(data.session_id);
           } else if (eventName === 'token' && data.text) {
@@ -187,7 +206,6 @@ export default function App() {
           } else if (eventName === 'done') {
             if (data.cart) setCart(data.cart);
             if (data.latest_order) {
-              setActiveOrder(data.latest_order);
               setOrders((prev) => {
                 const exists = prev.some((o) => o.order_id === data.latest_order.order_id);
                 return exists
@@ -195,6 +213,11 @@ export default function App() {
                       o.order_id === data.latest_order.order_id ? data.latest_order : o
                     )
                   : [data.latest_order, ...prev];
+              });
+              setActiveOrder((prev) => {
+                if (!prev) return data.latest_order;
+                if (prev.order_id === data.latest_order.order_id) return data.latest_order;
+                return prev;
               });
             }
             updateBot((m) => ({
@@ -216,18 +239,25 @@ export default function App() {
         },
       });
     } catch (err) {
-      updateBot((m) => ({
-        ...m,
-        content: `Error: ${err.message}`,
-        streaming: false,
-      }));
+      if (err?.name !== 'AbortError') {
+        updateBot((m) => ({
+          ...m,
+          content: `Error: ${err.message}`,
+          streaming: false,
+        }));
+      }
     } finally {
-      updateBot((m) => ({ ...m, streaming: false }));
-      setStreaming(false);
+      if (chatAbortRef.current === controller) {
+        updateBot((m) => ({ ...m, streaming: false }));
+        setStreaming(false);
+      }
     }
   };
 
   const handleResetChat = async () => {
+    chatAbortRef.current?.abort();
+    setStreaming(false);
+    setActionError('');
     try {
       await api.resetChat(token, sessionId);
     } catch {
@@ -239,6 +269,7 @@ export default function App() {
 
   const handleUpdateQty = async (dishId, nextQty) => {
     setCartBusy(true);
+    setActionError('');
     try {
       const updated = await api.updateCartItem(token, {
         dish_id: dishId,
@@ -247,7 +278,7 @@ export default function App() {
       });
       setCart(updated);
     } catch (err) {
-      alert(err.message);
+      setActionError(err.message);
     } finally {
       setCartBusy(false);
     }
@@ -255,21 +286,25 @@ export default function App() {
 
   const handleClearCart = async () => {
     setCartBusy(true);
+    setActionError('');
     try {
       const updated = await api.clearCart(token);
       setCart(updated);
+    } catch (err) {
+      setActionError(err.message);
     } finally {
       setCartBusy(false);
     }
   };
 
   const handleCancelOrder = async (orderId) => {
+    setActionError('');
     try {
       const updated = await api.cancelOrder(token, orderId);
       setActiveOrder(updated);
       setOrders((prev) => prev.map((o) => (o.order_id === orderId ? updated : o)));
     } catch (err) {
-      alert(err.message);
+      setActionError(err.message);
     }
   };
 
@@ -352,6 +387,18 @@ export default function App() {
         </div>
 
         <aside className="lg:col-span-4 space-y-4">
+          {actionError && (
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-200 text-xs flex items-start justify-between gap-2">
+              <span>{actionError}</span>
+              <button
+                onClick={() => setActionError('')}
+                className="text-red-300 hover:text-white cursor-pointer shrink-0"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           <CartPanel
             cart={cart}
             busy={cartBusy || streaming}

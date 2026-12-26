@@ -111,9 +111,16 @@ DB_NAME=twiggy_genie
 JWT_SECRET=replace-with-a-long-random-secret
 JWT_EXPIRE_HOURS=72
 GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-3.5-flash-lite
 
 # Optional: MCP URL used internally by LangGraph
 MCP_SERVER_URL=http://127.0.0.1:8000/mcp
+
+# Optional: restrict browser CORS origins (comma-separated)
+# CORS_ORIGINS=https://your-frontend.vercel.app
+
+# Optional: TTL (days) for temporary /api/eval/token users
+# EVAL_USER_TTL_DAYS=2
 ```
 
 Required settings:
@@ -194,7 +201,59 @@ The profile is used to:
 - Apply budget-aware recommendations
 - Isolate carts and orders by authenticated user
 
+## Test Logins & Eval Token Contract
+
+The web UI provides **3 one-click Demo Profiles** (Bengaluru Veg No-Peanut, Mumbai Jain, Chennai Non-Veg No-Shellfish) that mint isolated users via `POST /api/eval/token`, or you can sign up with any email/password.
+
+For automated tests, MCP Inspector, or custom clients, mint an isolated Bearer JWT with:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+```
+
+Response:
+
+```json
+{ "token": "<jwt>" }
+```
+
+Use that exact token as `Authorization: Bearer <jwt>` for both `/api/*` and `/mcp`. Eval users automatically expire after `EVAL_USER_TTL_DAYS` (default `2` days).
+
+### Sample MCP Client Config
+
+```json
+{
+  "mcpServers": {
+    "twiggy-genie": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer <jwt-from-eval-token>"
+      }
+    }
+  }
+}
+```
+
+## Feature Status
+
+| Area | Feature | Status |
+| :--- | :--- | :--- |
+| Commerce API | Dataset seeding (120 restaurants, 3,000 dishes, intact IDs) | Done |
+| Auth | JWT signup/login/profile + `POST /api/eval/token` | Done |
+| Remote MCP | Stateless Streamable HTTP at `/mcp` with all 8 typed tools | Done |
+| Guardrails | Diet matrix, synonym-normalized allergens, closed restaurants, qty cap (20), regex escaping | Done |
+| Confirmation | Server-side `CONF_*` ID (5-min TTL), `cart_hash`, invalidation on edit, live price re-check, >₹2,000 double confirm | Done |
+| Prompt Injection | Multi-layer sanitizer (names + descriptions, newlines + HTML comments) + prompt boundary + code guardrails | Done |
+| Genie Agent | LangGraph + Gemini consuming `/mcp`, ask-vs-act policy, same-turn preview gate, bounded memory | Done |
+| Web UI | Streaming SSE chat, collapsible tool-call traces, live cart panel, 5-stage SSE order tracker | Done |
+| Evals | Automated runner on 40 intents (Run 1 → Run 2 → Run 3) | Done |
+| Bonus | Hinglish support, browser Web Speech voice input, preference memory from recent orders | Done |
+
 ## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full Mermaid system diagram, confirmation state machine, MongoDB schema & indexes, guardrail layers, and trade-offs.
 
 ```text
 React UI
@@ -308,11 +367,12 @@ The commerce layer is intentionally enforced outside the LLM:
 - User allergens are checked against dish allergens.
 - One cart belongs to one restaurant.
 - Switching restaurants requires explicit cart replacement.
-- A confirmation ID is user-bound and expires after 15 minutes.
-- Cart edits invalidate a previously generated confirmation ID.
-- Confirmation IDs cannot be reused.
+- A confirmation ID is user-bound and expires after 5 minutes (`CONFIRMATION_TTL_SECONDS = 300`).
+- Cart edits and newer previews invalidate previously generated confirmation IDs (preventing edit-and-revert reuse).
+- Confirmation IDs cannot be reused and are claimed atomically alongside a cart-version check and live dish price check.
+- Per-item quantity is hard-capped at 20 across both `add` and `set` modes.
 - Orders above Rs. 2,000 require `confirm_high_value=true` after explicit re-confirmation.
-- Orders can only be cancelled during `PLACED` or `ACCEPTED`.
+- Orders can only be cancelled during `PLACED` or `ACCEPTED` (enforced atomically).
 
 ## Catalog Prompt-Injection Protection
 
@@ -373,6 +433,25 @@ Example:
 ```bash
 python evals/run_evals.py --limit 40 --out evals/results_run2.json --resume
 ```
+
+### Saved Evaluation Progression
+
+| Run | Intents | Task Success | Constraint Violations | Avg Tool Calls | Avg / P95 Latency | Total / Avg Est. Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Run 1 (baseline) | 25 | 21/25 (84.0%) | 0 | 3.28 | 12,245 ms / 22,068 ms | $0.04676 / $0.001871 |
+| Run 2 (fast-path & recursion fix) | 40 | 36/40 (90.0%) | 0 | 2.33 | 9,283 ms / 17,470 ms | $0.05158 / $0.001290 |
+| Run 3 (substitute & allergy clarity) | 40 | 40/40 (100.0%) | 0 | 2.60 | 10,273 ms / 23,408 ms | $0.06012 / $0.001503 |
+
+Key fixes between runs:
+- **Run 1 → Run 2:** Fixed `GRAPH_RECURSION_LIMIT` loops on direct allergen clashes (`prawn curry` with shellfish allergy, `egg fried rice` with egg allergy) by adding first-call fast paths in `prompts.py` and raising `recursion_limit` safely alongside `MAX_TOOL_ROUNDS = 8`.
+- **Run 2 → Run 3:** Handled unlisted exact dishes (e.g., `paneer biryani` in Pune, `chicken biryani` in Delhi) cleanly with disclosed closest safe substitutes, and improved zero-match allergy explanations (plus exposed `filter_note` in `SearchRestaurantsOutput`).
+
+## AI Usage Log
+
+| Tool / Model | How It Was Used | Human Verification |
+| :--- | :--- | :--- |
+| Gemini (`gemini-3.5-flash-lite`) | Runtime Genie agent via LangGraph consuming `/mcp` tools | Verified with 40-intent eval harness (0 constraint violations) and code-level guardrails |
+| AI coding assistants | Scaffolding boilerplate, reviewing edge cases, tightening regex/concurrency/XSS defenses, drafting documentation | All architecture, commerce guardrails, schemas, and tests reviewed line-by-line and verified locally |
 
 ## Frontend Build
 

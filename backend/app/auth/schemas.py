@@ -1,7 +1,10 @@
-from typing import Literal
+import math
+import re
+from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 DietType = Literal["veg", "jain", "eggetarian", "nonveg"]
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # Default city centers so eval users get realistic travel-time ETAs
 CITY_DEFAULT_COORDS: dict[str, tuple[float, float]] = {
@@ -31,24 +34,43 @@ def normalize_diet(value: str) -> str:
 
 
 def normalize_allergen(value: str) -> str:
-    cleaned = value.strip().lower()
+    cleaned = value.strip().lower().replace("-", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned)
     # Map common plural/synonym forms to a canonical singular token
     synonyms = {
         "peanuts": "peanut",
         "groundnut": "peanut",
         "groundnuts": "peanut",
         "nuts": "tree_nut",
-        "tree nuts": "tree_nut",
-        "treenuts": "tree_nut",
+        "nut": "tree_nut",
         "tree nut": "tree_nut",
+        "tree nuts": "tree_nut",
+        "tree_nuts": "tree_nut",
+        "treenut": "tree_nut",
+        "treenuts": "tree_nut",
+        "almond": "tree_nut",
+        "almonds": "tree_nut",
+        "cashew": "tree_nut",
+        "cashews": "tree_nut",
+        "kaju": "tree_nut",
+        "badam": "tree_nut",
+        "walnut": "tree_nut",
+        "walnuts": "tree_nut",
+        "pistachio": "tree_nut",
+        "pistachios": "tree_nut",
+        "pista": "tree_nut",
         "dairy": "dairy",
         "milk": "dairy",
         "lactose": "dairy",
         "eggs": "egg",
+        "soybean": "soy",
         "soybeans": "soy",
+        "soy bean": "soy",
+        "soy beans": "soy",
         "soya": "soy",
         "wheat": "gluten",
         "shellfish": "shellfish",
+        "sesame seed": "sesame",
         "sesame seeds": "sesame",
     }
     if cleaned in synonyms:
@@ -56,6 +78,28 @@ def normalize_allergen(value: str) -> str:
     if cleaned.endswith("s") and len(cleaned) > 3 and cleaned not in {"citrus"}:
         return cleaned[:-1]
     return cleaned
+
+
+def _normalize_allergen_list(values: Any) -> list[str]:
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise ValueError("Allergens must be a list of strings.")
+    normalized = set()
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        if item.strip():
+            normalized.add(normalize_allergen(item))
+    return sorted(normalized)
+
+
+def _validate_coord(value: float | None, name: str, min_val: float, max_val: float) -> float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or value < min_val or value > max_val:
+        raise ValueError(f"{name} must be a finite number between {min_val} and {max_val}.")
+    return value
 
 
 def default_coords_for_city(city: str) -> tuple[float, float]:
@@ -68,11 +112,36 @@ class SignupRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     city: str = "Bengaluru"
     address: str = "City Center"
-    lat: float | None = None
-    lng: float | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
     diet: DietType = "veg"
     allergens: list[str] = Field(default_factory=list)
     budget: int = Field(default=500, ge=50, le=50000)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not _EMAIL_RE.match(cleaned):
+            raise ValueError("Please provide a valid email address.")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def _check_password_bytes(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes.")
+        return v
+
+    @field_validator("lat")
+    @classmethod
+    def _check_lat(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lat", -90.0, 90.0)
+
+    @field_validator("lng")
+    @classmethod
+    def _check_lng(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lng", -180.0, 180.0)
 
     @field_validator("diet", mode="before")
     @classmethod
@@ -81,8 +150,8 @@ class SignupRequest(BaseModel):
 
     @field_validator("allergens", mode="before")
     @classmethod
-    def _norm_allergens(cls, v: list[str]) -> list[str]:
-        return sorted({normalize_allergen(a) for a in (v or []) if a and a.strip()})
+    def _norm_allergens(cls, v: Any) -> list[str]:
+        return _normalize_allergen_list(v)
 
 
 class LoginRequest(BaseModel):
@@ -93,11 +162,21 @@ class LoginRequest(BaseModel):
 class ProfileUpdateRequest(BaseModel):
     city: str | None = None
     address: str | None = None
-    lat: float | None = None
-    lng: float | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
     diet: DietType | None = None
     allergens: list[str] | None = None
     budget: int | None = Field(default=None, ge=50, le=50000)
+
+    @field_validator("lat")
+    @classmethod
+    def _check_lat(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lat", -90.0, 90.0)
+
+    @field_validator("lng")
+    @classmethod
+    def _check_lng(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lng", -180.0, 180.0)
 
     @field_validator("diet", mode="before")
     @classmethod
@@ -106,10 +185,10 @@ class ProfileUpdateRequest(BaseModel):
 
     @field_validator("allergens", mode="before")
     @classmethod
-    def _norm_allergens(cls, v: list[str] | None) -> list[str] | None:
+    def _norm_allergens(cls, v: Any) -> list[str] | None:
         if v is None:
             return None
-        return sorted({normalize_allergen(a) for a in v if a and a.strip()})
+        return _normalize_allergen_list(v)
 
 
 class EvalTokenRequest(BaseModel):
@@ -118,8 +197,18 @@ class EvalTokenRequest(BaseModel):
     city: str = "Bengaluru"
     budget: int = Field(default=500, ge=50, le=50000)
     address: str | None = None
-    lat: float | None = None
-    lng: float | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
+
+    @field_validator("lat")
+    @classmethod
+    def _check_lat(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lat", -90.0, 90.0)
+
+    @field_validator("lng")
+    @classmethod
+    def _check_lng(cls, v: float | None) -> float | None:
+        return _validate_coord(v, "lng", -180.0, 180.0)
 
     @field_validator("diet", mode="before")
     @classmethod
@@ -128,8 +217,8 @@ class EvalTokenRequest(BaseModel):
 
     @field_validator("allergens", mode="before")
     @classmethod
-    def _norm_allergens(cls, v: list[str]) -> list[str]:
-        return sorted({normalize_allergen(a) for a in (v or []) if a and a.strip()})
+    def _norm_allergens(cls, v: Any) -> list[str]:
+        return _normalize_allergen_list(v)
 
 
 class UserProfile(BaseModel):

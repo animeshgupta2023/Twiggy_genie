@@ -1,14 +1,14 @@
-import { PackageCheck, Truck, ChefHat, CheckCircle2, XCircle, Radio } from 'lucide-react';
+import { PackageCheck, Check, Truck, ChefHat, CheckCircle2, XCircle, Radio } from 'lucide-react';
 
 const STAGES = [
   { key: 'PLACED', label: 'Placed', icon: PackageCheck },
+  { key: 'ACCEPTED', label: 'Accepted', icon: Check },
   { key: 'PREPARING', label: 'Preparing', icon: ChefHat },
   { key: 'OUT_FOR_DELIVERY', label: 'On the Way', icon: Truck },
   { key: 'DELIVERED', label: 'Delivered', icon: CheckCircle2 },
 ];
 
 function stageIndex(status) {
-  if (status === 'CONFIRMED') return 0;
   const idx = STAGES.findIndex((s) => s.key === status);
   return idx === -1 ? 0 : idx;
 }
@@ -67,7 +67,7 @@ export default function OrderTracker({
               Order was cancelled.
             </div>
           ) : (
-            <div className="grid grid-cols-4 gap-1.5 pt-1">
+            <div className="grid grid-cols-5 gap-1 pt-1">
               {STAGES.map((stage, idx) => {
                 const Icon = stage.icon;
                 const done = idx <= currentIdx;

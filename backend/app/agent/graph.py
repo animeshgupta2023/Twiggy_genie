@@ -1,5 +1,7 @@
 import json
+import logging
 import time
+from collections import OrderedDict
 from typing import Any, AsyncGenerator
 
 from fastmcp import Client
@@ -17,9 +19,42 @@ from app.auth.schemas import UserProfile
 from app.commerce import service as commerce_service
 from app.config import settings
 
-# In-memory LangGraph checkpointer isolated by "{user.id}:{session_id}"
+logger = logging.getLogger(__name__)
+
+# Bounded in-memory LangGraph checkpointer isolated by "{user.id}:{session_id}"
 _checkpointer = MemorySaver()
+_thread_last_seen: OrderedDict[str, float] = OrderedDict()
+MAX_MEMORY_THREADS = 200
+MEMORY_THREAD_TTL_SECONDS = 7200  # 2 hours
 MAX_TOOL_ROUNDS = 8
+
+
+def _touch_thread(thread_id: str) -> None:
+    """Tracks thread activity and evicts expired or oldest sessions to prevent unbounded RAM growth."""
+    now = time.monotonic()
+    _thread_last_seen[thread_id] = now
+    _thread_last_seen.move_to_end(thread_id)
+
+    expired = [tid for tid, ts in _thread_last_seen.items() if (now - ts) > MEMORY_THREAD_TTL_SECONDS]
+    for tid in expired:
+        _thread_last_seen.pop(tid, None)
+        _checkpointer.delete_thread(tid)
+
+    while len(_thread_last_seen) > MAX_MEMORY_THREADS:
+        oldest_tid, _ = _thread_last_seen.popitem(last=False)
+        _checkpointer.delete_thread(oldest_tid)
+
+
+def _public_error_message(exc: Exception) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if "429" in msg or "resource_exhausted" in low or "rate_limit" in low or "quota" in low:
+        return "Genie is temporarily rate-limited by the AI provider. Please try again in a few seconds."
+    if "gemini_api_key" in low:
+        return "AI service is not configured on the server."
+    if "timeout" in low or "timed out" in low:
+        return "The AI assistant timed out while responding. Please try again."
+    return "Genie ran into an unexpected error while processing your request. Please try again."
 
 
 def _extract_text(message: Any) -> str:
@@ -166,7 +201,10 @@ def _build_agent_graph(tools: list[Any], system_prompt: str):
                 modified_ai = AIMessage(content=last_msg.content, tool_calls=allowed)
                 sub_res = await base_tool_node.ainvoke({"messages": [modified_ai]})
                 result_msgs.extend(sub_res["messages"])
-                if any(tc["name"] == "preview_order" for tc in allowed):
+                if any(
+                    getattr(m, "name", "") == "preview_order" and getattr(m, "status", None) != "error"
+                    for m in sub_res["messages"]
+                ):
                     turn_state["preview_called_this_turn"] = True
 
             for tc in blocked:
@@ -185,7 +223,10 @@ def _build_agent_graph(tools: list[Any], system_prompt: str):
             return {"messages": result_msgs}
 
         res = await base_tool_node.ainvoke(state)
-        if will_preview_now:
+        if will_preview_now and any(
+            getattr(m, "name", "") == "preview_order" and getattr(m, "status", None) != "error"
+            for m in res.get("messages", [])
+        ):
             turn_state["preview_called_this_turn"] = True
         return res
 
@@ -212,7 +253,9 @@ def _thread_id_for(user: UserProfile, session_id: str) -> str:
 
 
 def clear_session_memory(user: UserProfile, session_id: str) -> None:
-    _checkpointer.delete_thread(_thread_id_for(user, session_id))
+    tid = _thread_id_for(user, session_id)
+    _thread_last_seen.pop(tid, None)
+    _checkpointer.delete_thread(tid)
 
 
 async def run_genie_turn(
@@ -223,6 +266,8 @@ async def run_genie_turn(
 ) -> dict[str, Any]:
     """Non-streaming turn runner (used by POST /api/chat and the M6 eval harness)."""
     start_ts = time.perf_counter()
+    tid = _thread_id_for(user, session_id)
+    _touch_thread(tid)
     cart = await commerce_service.view_cart(user)
     recent_orders = await commerce_service.list_orders(user, limit=3)
     system_prompt = build_system_prompt(user, cart, recent_orders)
@@ -236,7 +281,7 @@ async def run_genie_turn(
         tools = await _discover_mcp_tools(mcp_client)
         graph = _build_agent_graph(tools, system_prompt)
         config = {
-            "configurable": {"thread_id": _thread_id_for(user, session_id)},
+            "configurable": {"thread_id": tid},
             "recursion_limit": 25,
         }
 
@@ -305,6 +350,8 @@ async def stream_genie_turn(
     yield _sse("session", {"session_id": session_id})
 
     try:
+        tid = _thread_id_for(user, session_id)
+        _touch_thread(tid)
         cart = await commerce_service.view_cart(user)
         recent_orders = await commerce_service.list_orders(user, limit=3)
         system_prompt = build_system_prompt(user, cart, recent_orders)
@@ -313,12 +360,13 @@ async def stream_genie_turn(
         pending_calls: dict[str, dict[str, Any]] = {}
         usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         reply_chunks: list[str] = []
+        needs_separator = False
 
         async with Client(_mcp_transport_for_user(token)) as mcp_client:
             tools = await _discover_mcp_tools(mcp_client)
             graph = _build_agent_graph(tools, system_prompt)
             config = {
-                "configurable": {"thread_id": _thread_id_for(user, session_id)},
+                "configurable": {"thread_id": tid},
                 "recursion_limit": 25,
             }
 
@@ -332,6 +380,10 @@ async def stream_genie_turn(
                     if metadata.get("langgraph_node") == "agent":
                         token_text = _extract_text(chunk)
                         if token_text:
+                            if needs_separator and reply_chunks:
+                                reply_chunks.append("\n\n")
+                                yield _sse("token", {"text": "\n\n"})
+                            needs_separator = False
                             reply_chunks.append(token_text)
                             yield _sse("token", {"text": token_text})
 
@@ -359,6 +411,8 @@ async def stream_genie_turn(
                                 )
 
                     if "tools" in data:
+                        if reply_chunks:
+                            needs_separator = True
                         cart_touched = False
                         order_touched = False
                         for msg in data["tools"].get("messages", []):
@@ -411,4 +465,5 @@ async def stream_genie_turn(
             },
         )
     except Exception as e:
-        yield _sse("error", {"message": str(e)})
+        logger.exception("Error while streaming Genie turn for user=%s session=%s", user.id, session_id)
+        yield _sse("error", {"message": _public_error_message(e)})

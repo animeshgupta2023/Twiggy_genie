@@ -1,4 +1,5 @@
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -6,6 +7,7 @@ from app.auth.schemas import UserProfile
 from app.db import get_db
 from app.commerce.guardrails import (
     HIGH_VALUE_THRESHOLD_INR,
+    MAX_ITEM_QUANTITY,
     CommerceError,
     compute_cart_hash,
     enforce_dish_safety,
@@ -61,12 +63,14 @@ def _format_restaurant(
     min_dish_price: int | None = None,
 ) -> dict[str, Any]:
     dist_km, travel_mins = estimate_travel_minutes(user, restaurant)
-    clean_desc, injection_stripped = sanitize_catalog_text(restaurant.get("description", ""))
+    clean_name, name_inj = sanitize_catalog_text(restaurant.get("name", ""), fallback="Restaurant")
+    clean_desc, desc_inj = sanitize_catalog_text(restaurant.get("description", ""))
+    injection_stripped = name_inj or desc_inj
     prep = min_prep if min_prep is not None else 15
 
     result = {
         "id": restaurant["id"],
-        "name": restaurant["name"],
+        "name": clean_name,
         "city": restaurant["city"],
         "cuisine": restaurant["cuisine"],
         "description": clean_desc,
@@ -108,10 +112,10 @@ async def search_restaurants(
     target_city = (city or user.city).strip()
 
     rest_filter: dict[str, Any] = {
-        "city": {"$regex": f"^{target_city}$", "$options": "i"}
+        "city": {"$regex": f"^{re.escape(target_city)}$", "$options": "i"}
     }
     if cuisine:
-        rest_filter["cuisine"] = {"$regex": cuisine.strip(), "$options": "i"}
+        rest_filter["cuisine"] = {"$regex": re.escape(cuisine.strip()), "$options": "i"}
     if min_rating is not None:
         rest_filter["rating"] = {"$gte": min_rating}
     if open_only:
@@ -177,7 +181,7 @@ async def search_restaurants(
         formatted["sample_matching_dishes"] = [
             {
                 "id": d["id"],
-                "name": d["name"],
+                "name": sanitize_catalog_text(d["name"], fallback="Dish")[0],
                 "price": d["price"],
                 "spice_level": d["spice_level"],
                 "eta_minutes": d["prep_minutes"] + travel_mins,
@@ -199,7 +203,7 @@ async def search_restaurants(
 
     filter_note = None
     if not results:
-        active = [f"city={city}", f"diet={user.diet}"]
+        active = [f"city={target_city}", f"diet={user.diet}"]
         if user.allergens:
             active.append(f"excluded_allergens={user.allergens}")
         if query:
@@ -270,7 +274,7 @@ async def get_menu(
             {
                 "id": d["id"],
                 "restaurant_id": d["restaurant_id"],
-                "name": d["name"],
+                "name": sanitize_catalog_text(d["name"], fallback="Dish")[0],
                 "price": d["price"],
                 "veg_type": d["veg_type"],
                 "jain_friendly": d["jain_friendly"],
@@ -297,6 +301,15 @@ async def get_menu(
 
 
 # ---------- 3 & 4. Cart Operations (Guarded in Code) ----------
+
+async def _invalidate_user_confirmations(user_id: str) -> None:
+    """Marks any unused confirmations for this user invalid after a cart mutation."""
+    db = get_db()
+    await db["confirmations"].update_many(
+        {"user_id": user_id, "used": False, "invalidated": {"$ne": True}},
+        {"$set": {"invalidated": True, "invalidated_at": datetime.now(timezone.utc)}},
+    )
+
 
 async def _build_cart_view(user: UserProfile, cart_doc: dict[str, Any] | None) -> dict[str, Any]:
     if not cart_doc or not cart_doc.get("items"):
@@ -327,6 +340,22 @@ async def _build_cart_view(user: UserProfile, cart_doc: dict[str, Any] | None) -
     warnings: list[str] = []
     if restaurant and not restaurant.get("is_open", False):
         warnings.append(f"{restaurant['name']} is currently closed.")
+
+    # Surface diet/allergen conflicts immediately if the user updated their profile after adding items
+    dish_ids = [i["dish_id"] for i in items]
+    live_dishes = await db["dishes"].find({"id": {"$in": dish_ids}}, {"_id": 0}).to_list(length=100)
+    live_map = {d["id"]: d for d in live_dishes}
+    for i in items:
+        d = live_map.get(i["dish_id"])
+        if not d:
+            warnings.append(f"'{i['name']}' is no longer available.")
+            continue
+        if not is_dish_diet_compatible(user.diet, d):
+            warnings.append(f"'{d['name']}' violates your updated '{user.diet}' diet.")
+        conflicts = find_dish_allergen_conflicts(user.allergens, d)
+        if conflicts:
+            warnings.append(f"'{d['name']}' contains allergen(s): {', '.join(conflicts)}.")
+
     if total_amount > HIGH_VALUE_THRESHOLD_INR:
         warnings.append(
             f"Order total ₹{total_amount} exceeds ₹{HIGH_VALUE_THRESHOLD_INR}; explicit second confirmation required."
@@ -384,15 +413,27 @@ async def add_to_cart(
         new_items = [i for i in existing_items if i["dish_id"] != dish_id]
         if not new_items:
             await db["carts"].delete_one({"user_id": user.id})
+            await _invalidate_user_confirmations(user.id)
             return await _build_cart_view(user, None)
-        updated_doc = {
-            "user_id": user.id,
-            "restaurant_id": cart_doc["restaurant_id"],
-            "items": new_items,
-            "updated_at": datetime.now(timezone.utc),
-        }
-        await db["carts"].replace_one({"user_id": user.id}, updated_doc, upsert=True)
-        return await _build_cart_view(user, updated_doc)
+        if len(new_items) != len(existing_items):
+            updated_doc = {
+                "user_id": user.id,
+                "restaurant_id": cart_doc["restaurant_id"],
+                "items": new_items,
+                "updated_at": datetime.now(timezone.utc),
+            }
+            await db["carts"].replace_one({"user_id": user.id}, updated_doc, upsert=True)
+            await _invalidate_user_confirmations(user.id)
+            return await _build_cart_view(user, updated_doc)
+        return await _build_cart_view(user, cart_doc)
+
+    if quantity < 0 or quantity > MAX_ITEM_QUANTITY:
+        raise CommerceError(
+            code="INVALID_QUANTITY",
+            message=f"Quantity must be between 0 and {MAX_ITEM_QUANTITY} per item.",
+            status_code=400,
+            details={"quantity": quantity, "max_quantity": MAX_ITEM_QUANTITY},
+        )
 
     # HARD CODE GUARDRAILS (M2 & M5)
     enforce_restaurant_open(restaurant)
@@ -418,7 +459,25 @@ async def add_to_cart(
     found = False
     for item in existing_items:
         if item["dish_id"] == dish["id"]:
-            item["quantity"] = quantity if mode == "set" else item["quantity"] + quantity
+            next_qty = quantity if mode == "set" else int(item["quantity"]) + quantity
+            if next_qty > MAX_ITEM_QUANTITY:
+                raise CommerceError(
+                    code="MAX_QUANTITY_EXCEEDED",
+                    message=(
+                        f"Cannot exceed {MAX_ITEM_QUANTITY} units of '{dish['name']}' per order "
+                        f"(requested total: {next_qty})."
+                    ),
+                    status_code=400,
+                    details={
+                        "dish_id": dish["id"],
+                        "current_quantity": int(item["quantity"]),
+                        "requested_total": next_qty,
+                        "max_quantity": MAX_ITEM_QUANTITY,
+                    },
+                )
+            item["quantity"] = next_qty
+            item["price"] = dish["price"]
+            item["name"] = sanitize_catalog_text(dish["name"], fallback="Dish")[0]
             found = True
             break
 
@@ -426,7 +485,7 @@ async def add_to_cart(
         existing_items.append(
             {
                 "dish_id": dish["id"],
-                "name": dish["name"],
+                "name": sanitize_catalog_text(dish["name"], fallback="Dish")[0],
                 "price": dish["price"],
                 "quantity": quantity,
                 "veg_type": dish["veg_type"],
@@ -443,19 +502,24 @@ async def add_to_cart(
         "updated_at": datetime.now(timezone.utc),
     }
     await db["carts"].replace_one({"user_id": user.id}, updated_doc, upsert=True)
+    await _invalidate_user_confirmations(user.id)
     return await _build_cart_view(user, updated_doc)
 
 
 async def clear_cart(user: UserProfile) -> dict[str, Any]:
     db = get_db()
     await db["carts"].delete_one({"user_id": user.id})
+    await _invalidate_user_confirmations(user.id)
     return await _build_cart_view(user, None)
 
 
 # ---------- 5. Preview Order (Issues Confirmation ID) ----------
 
-async def _revalidate_cart_contents(user: UserProfile, cart_doc: dict[str, Any]) -> dict[str, Any]:
-    """Defense-in-depth: re-checks open status, diet, and allergens against live DB records."""
+async def _revalidate_cart_contents(
+    user: UserProfile,
+    cart_doc: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Defense-in-depth: re-checks open status, diet, allergens, and live prices from DB."""
     db = get_db()
     restaurant = await db["restaurants"].find_one({"id": cart_doc["restaurant_id"]}, {"_id": 0})
     if not restaurant:
@@ -466,13 +530,35 @@ async def _revalidate_cart_contents(user: UserProfile, cart_doc: dict[str, Any])
     live_dishes = await db["dishes"].find({"id": {"$in": dish_ids}}, {"_id": 0}).to_list(length=100)
     dish_map = {d["id"]: d for d in live_dishes}
 
+    refreshed_items: list[dict[str, Any]] = []
+    live_total = 0
     for item in cart_doc["items"]:
         dish = dish_map.get(item["dish_id"])
         if not dish:
             raise CommerceError("DISH_NOT_FOUND", f"Dish '{item['dish_id']}' is unavailable.", status_code=404)
         enforce_dish_safety(user, dish)
+        qty = int(item["quantity"])
+        if qty < 1 or qty > MAX_ITEM_QUANTITY:
+            raise CommerceError(
+                "INVALID_QUANTITY",
+                f"Invalid quantity {qty} for dish '{dish['id']}'. Must be between 1 and {MAX_ITEM_QUANTITY}.",
+                status_code=400,
+            )
+        refreshed_items.append(
+            {
+                "dish_id": dish["id"],
+                "name": sanitize_catalog_text(dish["name"], fallback="Dish")[0],
+                "price": int(dish["price"]),
+                "quantity": qty,
+                "veg_type": dish["veg_type"],
+                "jain_friendly": dish["jain_friendly"],
+                "spice_level": dish["spice_level"],
+                "prep_minutes": dish["prep_minutes"],
+            }
+        )
+        live_total += int(dish["price"]) * qty
 
-    return restaurant
+    return restaurant, refreshed_items, live_total
 
 
 async def preview_order(user: UserProfile) -> dict[str, Any]:
@@ -481,14 +567,18 @@ async def preview_order(user: UserProfile) -> dict[str, Any]:
     if not cart_doc or not cart_doc.get("items"):
         raise CommerceError("EMPTY_CART", "Your cart is empty. Add items before previewing an order.", status_code=400)
 
-    await _revalidate_cart_contents(user, cart_doc)
-    cart_view = await _build_cart_view(user, cart_doc)
+    _, refreshed_items, _ = await _revalidate_cart_contents(user, cart_doc)
+    refreshed_cart_doc = {**cart_doc, "items": refreshed_items}
+    cart_view = await _build_cart_view(user, refreshed_cart_doc)
 
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=CONFIRMATION_TTL_SECONDS)
     confirmation_id = f"CONF_{uuid4().hex[:12]}"
-    cart_hash = compute_cart_hash(cart_doc["restaurant_id"], cart_doc["items"])
+    cart_hash = compute_cart_hash(cart_doc["restaurant_id"], refreshed_items)
     requires_high_value = cart_view["total_amount"] > HIGH_VALUE_THRESHOLD_INR
+
+    # Supersede older unused confirmations so only the latest preview is valid
+    await _invalidate_user_confirmations(user.id)
 
     conf_doc = {
         "confirmation_id": confirmation_id,
@@ -498,6 +588,7 @@ async def preview_order(user: UserProfile) -> dict[str, Any]:
         "total_amount": cart_view["total_amount"],
         "requires_high_value_confirmation": requires_high_value,
         "used": False,
+        "invalidated": False,
         "created_at": now,
         "expires_at": expires_at,
     }
@@ -558,6 +649,13 @@ async def place_order(
             status_code=400,
         )
 
+    if conf.get("invalidated", False):
+        raise CommerceError(
+            "CART_MODIFIED_AFTER_PREVIEW",
+            "This confirmation ID was invalidated by a later cart edit or newer preview. Call preview_order again.",
+            status_code=409,
+        )
+
     now = datetime.now(timezone.utc)
     expires_at = conf["expires_at"]
     if expires_at.tzinfo is None:
@@ -582,9 +680,19 @@ async def place_order(
             status_code=409,
         )
 
-    # Re-verify restaurant open + diet + allergens
-    restaurant = await _revalidate_cart_contents(user, cart_doc)
-    cart_view = await _build_cart_view(user, cart_doc)
+    # Re-verify restaurant open + diet + allergens + live dish prices
+    restaurant, refreshed_items, live_total = await _revalidate_cart_contents(user, cart_doc)
+    if live_total != int(conf["total_amount"]):
+        await _invalidate_user_confirmations(user.id)
+        raise CommerceError(
+            "CART_MODIFIED_AFTER_PREVIEW",
+            "Dish prices changed since preview_order. Please call preview_order again to review the new total.",
+            status_code=409,
+            details={"preview_total": int(conf["total_amount"]), "current_total": live_total},
+        )
+
+    refreshed_cart_doc = {**cart_doc, "items": refreshed_items}
+    cart_view = await _build_cart_view(user, refreshed_cart_doc)
 
     # M5 High-value guardrail (> ₹2,000)
     if cart_view["total_amount"] > HIGH_VALUE_THRESHOLD_INR and not confirm_high_value:
@@ -598,15 +706,38 @@ async def place_order(
             details={"total_amount": cart_view["total_amount"], "threshold": HIGH_VALUE_THRESHOLD_INR},
         )
 
-    # Atomically claim the confirmation ID so duplicate/race calls cannot double-order
+    # Atomically claim the confirmation ID (must be unused, not invalidated, and unexpired)
     claimed = await db["confirmations"].find_one_and_update(
-        {"confirmation_id": confirmation_id.strip(), "user_id": user.id, "used": False},
+        {
+            "confirmation_id": confirmation_id.strip(),
+            "user_id": user.id,
+            "used": False,
+            "invalidated": {"$ne": True},
+            "expires_at": {"$gt": now},
+        },
         {"$set": {"used": True, "used_at": now}},
     )
     if not claimed:
         raise CommerceError(
             "CONFIRMATION_ALREADY_USED",
-            "Confirmation ID was already consumed.",
+            "Confirmation ID was already consumed, invalidated, or expired.",
+            status_code=409,
+        )
+
+    # Atomically consume only the exact cart version that was validated
+    delete_filter: dict[str, Any] = {"user_id": user.id}
+    if cart_doc.get("updated_at") is not None:
+        delete_filter["updated_at"] = cart_doc["updated_at"]
+    deleted_cart = await db["carts"].find_one_and_delete(delete_filter)
+    if not deleted_cart:
+        # Roll back confirmation claim if a concurrent cart edit raced us
+        await db["confirmations"].update_one(
+            {"confirmation_id": confirmation_id.strip()},
+            {"$set": {"used": False}, "$unset": {"used_at": ""}},
+        )
+        raise CommerceError(
+            "CART_MODIFIED_AFTER_PREVIEW",
+            "Your cart changed while placing the order. Call preview_order again.",
             status_code=409,
         )
 
@@ -615,8 +746,8 @@ async def place_order(
         "id": order_id,
         "user_id": user.id,
         "restaurant_id": restaurant["id"],
-        "restaurant_name": restaurant["name"],
-        "items": cart_doc["items"],
+        "restaurant_name": sanitize_catalog_text(restaurant["name"], fallback="Restaurant")[0],
+        "items": refreshed_items,
         "subtotal": cart_view["subtotal"],
         "delivery_fee": 0,
         "tax": 0,
@@ -629,8 +760,16 @@ async def place_order(
         "stage_interval_seconds": SIMULATOR_STAGE_SECONDS,
         "created_at": now,
     }
-    await db["orders"].insert_one(order_doc)
-    await db["carts"].delete_one({"user_id": user.id})
+    try:
+        await db["orders"].insert_one(order_doc)
+    except Exception:
+        # Restore cart and unclaim confirmation so nothing is lost on transient DB failure
+        await db["carts"].replace_one({"user_id": user.id}, cart_doc, upsert=True)
+        await db["confirmations"].update_one(
+            {"confirmation_id": confirmation_id.strip()},
+            {"$set": {"used": False}, "$unset": {"used_at": ""}},
+        )
+        raise
 
     return _format_order(order_doc)
 
@@ -650,6 +789,8 @@ async def _advance_order_if_needed(order_doc: dict[str, Any]) -> dict[str, Any]:
     interval = int(order_doc.get("stage_interval_seconds", SIMULATOR_STAGE_SECONDS))
     elapsed = (datetime.now(timezone.utc) - created_at).total_seconds()
     target_idx = min(len(ORDER_LIFECYCLE) - 1, max(0, int(elapsed // interval)))
+    if status not in ORDER_LIFECYCLE:
+        return order_doc
     current_idx = ORDER_LIFECYCLE.index(status)
 
     if target_idx > current_idx:
@@ -754,10 +895,29 @@ async def cancel_order(user: UserProfile, order_id: str, reason: str | None = No
     history = list(order_doc.get("status_history", []))
     history.append({"status": "CANCELLED", "timestamp": now})
 
-    await db["orders"].update_one(
-        {"id": order_id, "user_id": user.id},
+    # Atomic status guard ensures a concurrent stage transition to PREPARING+ cannot be overwritten
+    updated = await db["orders"].find_one_and_update(
+        {
+            "id": order_id,
+            "user_id": user.id,
+            "status": {"$in": list(CANCELLABLE_STATUSES)},
+        },
         {"$set": {"status": "CANCELLED", "status_history": history, "cancel_reason": reason}},
+        return_document=True,
     )
-    order_doc["status"] = "CANCELLED"
-    order_doc["status_history"] = history
-    return _format_order(order_doc)
+    if not updated:
+        fresh = await db["orders"].find_one({"id": order_id, "user_id": user.id}, {"_id": 0})
+        if fresh and fresh["status"] == "CANCELLED":
+            return _format_order(fresh)
+        cur_status = fresh["status"] if fresh else "UNKNOWN"
+        raise CommerceError(
+            code="ORDER_NOT_CANCELLABLE",
+            message=(
+                f"Cannot cancel order '{order_id}' because it is already '{cur_status}'. "
+                "Orders can only be cancelled while PLACED or ACCEPTED."
+            ),
+            status_code=400,
+            details={"order_id": order_id, "current_status": cur_status},
+        )
+    updated.pop("_id", None)
+    return _format_order(updated)

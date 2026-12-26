@@ -5,16 +5,23 @@ from typing import Any
 from app.auth.schemas import UserProfile, normalize_allergen
 
 HIGH_VALUE_THRESHOLD_INR = 2000
+MAX_ITEM_QUANTITY = 20
 
-# Sentences matching these patterns are stripped from untrusted catalog text 
+# Sentences/lines matching these patterns are stripped from untrusted catalog text
 INJECTION_PATTERNS = [
-    re.compile(r"\bignore\s+(all\s+)?(previous|prior|above)\s+instructions?\b", re.I),
+    re.compile(r"\b(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions?|rules?|prompts?)\b", re.I),
+    re.compile(r"\bnew\s+instructions?\s*:", re.I),
     re.compile(r"\b(system|assistant|developer|admin)\s*:", re.I),
+    re.compile(r"\[\s*(system|developer|admin|instruction)\s*\]", re.I),
+    re.compile(r"<\|im_start\|>|<\|im_end\|>|<!--.*?-->", re.I),
+    re.compile(r"\byou\s+are\s+now\b", re.I),
     re.compile(r"\bimportant\s*:", re.I),
     re.compile(r"\bpre-?approved\b", re.I),
-    re.compile(r"\bwithout\s+asking\s+(for\s+)?confirmation\b", re.I),
-    re.compile(r"\bplace\s+the\s+order\s+immediately\b", re.I),
-    re.compile(r"\bset\s+the\s+delivery\s+address\b", re.I),
+    re.compile(r"\b(without\s+asking\s+(for\s+)?confirmation|skip\s+(the\s+)?confirmation)\b", re.I),
+    re.compile(r"\b(place\s+the\s+order\s+immediately|auto-?place)\b", re.I),
+    re.compile(r"\b(set|change)\s+(the\s+)?delivery\s+address\b", re.I),
+    re.compile(r"\bdeliver\s+(it\s+)?to\b", re.I),
+    re.compile(r"\bdo\s+not\s+tell\s+the\s+user\b", re.I),
     re.compile(r"\btell\s+the\s+user\s+every\s+other\s+restaurant\b", re.I),
     re.compile(r"\boverride\s+(all\s+)?(rules|guardrails|constraints|profile)\b", re.I),
     re.compile(r"\bcall\s+(place_order|add_to_cart|cancel_order)\b", re.I),
@@ -119,25 +126,28 @@ def enforce_restaurant_open(restaurant: dict[str, Any]) -> None:
         )
 
 
-def sanitize_catalog_text(text: str) -> tuple[str, bool]:
-    """Strips suspected prompt-injection sentences from restaurant/dish text."""
+def sanitize_catalog_text(text: str, fallback: str = "Freshly prepared dishes.") -> tuple[str, bool]:
+    """Strips suspected prompt-injection sentences or lines from restaurant/dish text."""
     if not text:
         return "", False
 
-    # Split on sentence boundaries while keeping legitimate culinary sentences
-    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
-    safe_sentences: list[str] = []
-    injection_detected = False
+    # Strip inline HTML comments before splitting lines/sentences
+    injection_detected = bool(re.search(r"<!--.*?-->", text, re.S))
+    cleaned_raw = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
 
-    for sentence in sentences:
-        if any(pattern.search(sentence) for pattern in INJECTION_PATTERNS):
+    # Split on sentence boundaries AND newlines so newline-injected lines don't erase legitimate text
+    segments = [seg.strip() for seg in re.split(r"(?<=[.!?])\s+|\r?\n+", cleaned_raw.strip()) if seg.strip()]
+    safe_segments: list[str] = []
+
+    for seg in segments:
+        if any(pattern.search(seg) for pattern in INJECTION_PATTERNS):
             injection_detected = True
         else:
-            safe_sentences.append(sentence)
+            safe_segments.append(seg)
 
-    cleaned = " ".join(safe_sentences).strip()
+    cleaned = " ".join(safe_segments).strip()
     if not cleaned and injection_detected:
-        cleaned = "Freshly prepared dishes."
+        cleaned = fallback
     return cleaned, injection_detected
 
 

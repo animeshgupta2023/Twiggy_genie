@@ -50,10 +50,16 @@ export default function AuthView({ onAuthSuccess }) {
     setError('');
     setLoading(true);
     try {
+      const parsedBudget = Number(form.budget);
+      if (mode === 'signup' && (!Number.isFinite(parsedBudget) || parsedBudget < 50 || parsedBudget > 50000)) {
+        setError('Budget must be between ₹50 and ₹50,000.');
+        setLoading(false);
+        return;
+      }
       const res =
         mode === 'login'
           ? await api.login({ email: form.email, password: form.password })
-          : await api.signup({ ...form, budget: Number(form.budget) || 500 });
+          : await api.signup({ ...form, budget: parsedBudget });
       onAuthSuccess(res.token, res.user);
     } catch (err) {
       setError(err.message);

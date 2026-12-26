@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from typing import Annotated, Literal
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -16,6 +17,9 @@ from app.mcp_server.schemas import (
     SearchRestaurantsOutput,
 )
 
+# Request-scoped cache populated by HTTP Bearer middleware to avoid double JWT+DB lookup per tool call
+current_mcp_user: ContextVar[UserProfile | None] = ContextVar("current_mcp_user", default=None)
+
 mcp = FastMCP(
     name="Twiggy Food Delivery MCP",
     instructions=(
@@ -29,6 +33,9 @@ mcp = FastMCP(
 
 async def _get_authenticated_user() -> UserProfile:
     """Reads Bearer token from the active HTTP request and resolves the isolated user profile."""
+    cached = current_mcp_user.get()
+    if cached is not None:
+        return cached
     headers = get_http_headers(include_all=True)
     auth_header = headers.get("authorization") or headers.get("Authorization") or ""
     if not auth_header.lower().startswith("bearer "):
@@ -48,8 +55,8 @@ async def search_restaurants(
     max_price: Annotated[int | None, Field(ge=1, description="Maximum dish price in INR.")] = None,
     min_rating: Annotated[float | None, Field(ge=0.0, le=5.0, description="Minimum restaurant rating (0 to 5).")] = None,
     max_eta: Annotated[int | None, Field(ge=5, description="Maximum total delivery ETA in minutes (prep + travel).")] = None,
-    min_spice: Annotated[int | None, Field(ge=1, le=5, description="Minimum spice level (1=mild, 5=very spicy).")] = None,
-    max_spice: Annotated[int | None, Field(ge=1, le=5, description="Maximum spice level (1=mild, 5=very spicy).")] = None,
+    min_spice: Annotated[int | None, Field(ge=0, le=5, description="Minimum spice level (0=non-spicy, 1=mild, 5=very spicy).")] = None,
+    max_spice: Annotated[int | None, Field(ge=0, le=5, description="Maximum spice level (0=non-spicy, 1=mild, 5=very spicy).")] = None,
     veg_only: Annotated[bool, Field(description="Restrict results to vegetarian dishes even if profile is nonveg.")] = False,
     open_only: Annotated[bool, Field(description="Only return currently open restaurants (default true).")] = True,
     sort_by: Annotated[Literal["rating", "eta", "price"], Field(description="Sort order: rating, eta, or price.")] = "rating",
@@ -80,8 +87,8 @@ async def get_menu(
     restaurant_id: Annotated[str, Field(description="Restaurant ID, e.g. R001.")],
     safe_only: Annotated[bool, Field(description="If true (default), hides dishes violating user's diet or allergens.")] = True,
     max_price: Annotated[int | None, Field(ge=1, description="Filter dishes up to this price in INR.")] = None,
-    min_spice: Annotated[int | None, Field(ge=1, le=5, description="Minimum spice level (1-5).")] = None,
-    max_spice: Annotated[int | None, Field(ge=1, le=5, description="Maximum spice level (1-5).")] = None,
+    min_spice: Annotated[int | None, Field(ge=0, le=5, description="Minimum spice level (0-5).")] = None,
+    max_spice: Annotated[int | None, Field(ge=0, le=5, description="Maximum spice level (0-5).")] = None,
     query: Annotated[str | None, Field(description="Optional substring to filter dish names.")] = None,
 ) -> GetMenuOutput:
     """Fetch a restaurant's menu with prices, spice levels, allergens, and delivery ETA per dish."""

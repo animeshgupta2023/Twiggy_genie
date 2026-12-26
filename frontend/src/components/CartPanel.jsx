@@ -89,7 +89,8 @@ export default function CartPanel({
                 </button>
                 <span className="px-2 text-xs font-medium text-white">{item.quantity}</span>
                 <button
-                  disabled={busy}
+                  disabled={busy || item.quantity >= 20}
+                  title={item.quantity >= 20 ? 'Maximum 20 per item' : 'Increase quantity'}
                   onClick={() => onUpdateQty(item.dish_id, item.quantity + 1)}
                   className="p-1 text-slate-400 hover:text-white cursor-pointer disabled:opacity-40"
                 >

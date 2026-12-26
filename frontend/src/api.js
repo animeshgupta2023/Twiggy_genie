@@ -12,7 +12,7 @@ async function request(path, { method = 'GET', token, body } = {}) {
   });
 
   const text = await res.text();
-  let data = null;
+  let data;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
@@ -51,6 +51,9 @@ export async function streamSSE(path, { method = 'POST', token, body, signal, on
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(errText || `Stream failed (${res.status})`);
+  }
+  if (!res.body) {
+    throw new Error('Streaming response body is unavailable in this browser.');
   }
 
   const reader = res.body.getReader();

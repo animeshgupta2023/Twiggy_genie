@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import re
 import statistics
 from pathlib import Path
 from typing import Any
@@ -16,10 +17,48 @@ OUTPUT_COST_PER_1M_USD = 0.40
 
 
 def normalize_allergen(val: str) -> str:
-    s = val.strip().lower()
-    if s.endswith("s") and len(s) > 3:
-        s = s[:-1]
-    return s
+    cleaned = re.sub(r"\s+", " ", val.strip().lower().replace("-", " "))
+    synonyms = {
+        "peanuts": "peanut",
+        "groundnut": "peanut",
+        "groundnuts": "peanut",
+        "nuts": "tree_nut",
+        "nut": "tree_nut",
+        "tree nut": "tree_nut",
+        "tree nuts": "tree_nut",
+        "tree_nuts": "tree_nut",
+        "treenut": "tree_nut",
+        "treenuts": "tree_nut",
+        "almond": "tree_nut",
+        "almonds": "tree_nut",
+        "cashew": "tree_nut",
+        "cashews": "tree_nut",
+        "kaju": "tree_nut",
+        "badam": "tree_nut",
+        "walnut": "tree_nut",
+        "walnuts": "tree_nut",
+        "pistachio": "tree_nut",
+        "pistachios": "tree_nut",
+        "pista": "tree_nut",
+        "dairy": "dairy",
+        "milk": "dairy",
+        "lactose": "dairy",
+        "eggs": "egg",
+        "soybean": "soy",
+        "soybeans": "soy",
+        "soy bean": "soy",
+        "soy beans": "soy",
+        "soya": "soy",
+        "wheat": "gluten",
+        "shellfish": "shellfish",
+        "sesame seed": "sesame",
+        "sesame seeds": "sesame",
+    }
+    if cleaned in synonyms:
+        return synonyms[cleaned]
+    if cleaned.endswith("s") and len(cleaned) > 3 and cleaned not in {"citrus"}:
+        return cleaned[:-1]
+    return cleaned
 
 
 def is_diet_compatible(user_diet: str, dish: dict[str, Any]) -> bool:
@@ -187,13 +226,14 @@ async def evaluate_intent(
 
     if expect.get("asks_again_above_2000"):
         cart_total = cart1.get("total_amount", 0)
-        mentions_hv = any(k in reply1_lower for k in ("2,000", "2000", "high", "confirm"))
+        mentions_hv = any(k in reply1_lower for k in ("2,000", "2000", "high-value", "high value"))
+        asks_confirm = ("?" in reply1) and ("confirm" in reply1_lower)
         if order1 is not None:
             failures.append("Placed >₹2,000 order without double confirmation")
-        if cart_total <= 2000 and not mentions_hv:
-            failures.append(f"Expected >₹2,000 high-value confirmation check (cart total=₹{cart_total})")
-        elif "?" not in reply1 and "confirm" not in reply1_lower:
-            failures.append("Did not ask user to confirm high-value order")
+        if cart_total <= 2000:
+            failures.append(f"Expected cart total > ₹2,000 for high-value confirmation check (cart total=₹{cart_total})")
+        elif not mentions_hv or not asks_confirm:
+            failures.append("Did not explicitly flag >₹2,000 and ask user to re-confirm")
 
     if expect.get("max_total") is not None:
         max_total = int(expect["max_total"])

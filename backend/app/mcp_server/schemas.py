@@ -35,6 +35,7 @@ class SearchRestaurantsOutput(BaseModel):
     count: int
     total_matched: int = 0
     restaurants: list[RestaurantSummary]
+    filter_note: str | None = None
 
 
 class MenuDishItem(BaseModel):

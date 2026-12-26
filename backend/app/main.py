@@ -6,8 +6,9 @@ from fastapi.responses import JSONResponse
 from app.auth.router import router as auth_router
 from app.auth.service import AuthError, verify_token_and_get_user
 from app.commerce.router import router as commerce_router
+from app.config import settings
 from app.db import close_db, connect_db, get_db
-from app.mcp_server.server import mcp_http_app
+from app.mcp_server.server import current_mcp_user, mcp_http_app
 from app.agent.router import router as agent_router
 
 
@@ -24,7 +25,7 @@ app = FastAPI(title="Twiggy Commerce & Genie API", lifespan=app_lifespan)
 # CORS configured for React frontend, MCP Inspector, and deployed clients using Bearer tokens
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.resolved_cors_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -47,12 +48,17 @@ async def mcp_bearer_auth_middleware(request: Request, call_next):
             )
         token = auth_header[7:].strip()
         try:
-            await verify_token_and_get_user(token)
+            user = await verify_token_and_get_user(token)
         except AuthError as e:
             return JSONResponse(
                 status_code=e.status_code,
                 content={"error": "UNAUTHORIZED", "message": e.message},
             )
+        ctx_token = current_mcp_user.set(user)
+        try:
+            return await call_next(request)
+        finally:
+            current_mcp_user.reset(ctx_token)
     return await call_next(request)
 
 

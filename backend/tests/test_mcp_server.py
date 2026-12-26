@@ -87,6 +87,18 @@ async def test_mcp_tools_schemas_guardrails_and_full_order_flow(live_server_url:
         )
         assert search_res.structured_content["count"] > 0
 
+        # 2b. Verify filter_note is preserved on zero-match & max_spice=0 is valid
+        empty_res = await client.call_tool(
+            "search_restaurants",
+            {"query": "nonexistent_dish_xyz_123"},
+        )
+        assert empty_res.structured_content["count"] == 0
+        assert empty_res.structured_content.get("filter_note") is not None
+        assert "city=Bengaluru" in empty_res.structured_content["filter_note"]
+
+        mild_res = await client.call_tool("search_restaurants", {"min_spice": 0, "max_spice": 0})
+        assert "count" in mild_res.structured_content
+
         # 3. Call get_menu on R001 directly (dataset README contract check)
         menu_res = await client.call_tool("get_menu", {"restaurant_id": "R001"})
         menu_data = menu_res.structured_content

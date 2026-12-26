@@ -21,11 +21,14 @@ async def connect_db() -> None:
     # User, cart, confirmation, and order isolation indexes
     await _db["users"].create_index("id", unique=True)
     await _db["users"].create_index("email", unique=True, sparse=True)
+    await _db["users"].create_index("expires_at", expireAfterSeconds=0)
     await _db["carts"].create_index("user_id", unique=True)
     await _db["confirmations"].create_index("confirmation_id", unique=True)
     await _db["confirmations"].create_index("expires_at", expireAfterSeconds=0)
+    await _db["confirmations"].create_index([("user_id", 1), ("used", 1)])
     await _db["orders"].create_index("id", unique=True)
     await _db["orders"].create_index("user_id")
+    await _db["orders"].create_index([("user_id", 1), ("created_at", -1)])
 
 
 async def close_db() -> None:
